@@ -57,7 +57,8 @@ interface GoLiveEngine {
     desktopInputPool: { get(id: string): unknown; release(input: unknown): void; };
 }
 const GoLiveMediaEngineStore = findStoreLazy("MediaEngineStore") as { getMediaEngine(): GoLiveEngine; };
-import { captureConnectedBackend, connectedBackend, getApiEndpoint, getCdnHost, getGatewayEndpoint, getMediaProxyEndpoint, hasEndpoints, linkCurrentAccount, prepareTokenForBackend, TokenStorage, writeEndpointEnv } from "./utils";
+import { fluxerAuthBody, fluxerGatewayPayload, getCaptchaToken, rewriteApiVersion, rewriteGatewayUrl, translateFrames } from "./fluxer";
+import { captureConnectedBackend, connectedBackend, getApiEndpoint, getApiVersion, getCdnHost, getGatewayEndpoint, getMediaProxyEndpoint, hasEndpoints, linkCurrentAccount, prepareTokenForBackend, TokenStorage, writeEndpointEnv } from "./utils";
 import { CustomVideoPlayer, expireSeekableMedia, makeMediaSeekable, releaseSeekableMedia } from "./videoPlayer";
 
 const logger = new Logger("ChangeEndpoint");
@@ -304,6 +305,13 @@ function backendOfUrl(url: string) {
     return hosts.includes(host) ? connectedBackend : null;
 }
 
+const apiVersionOf = (url: string) => {
+    const backend = backendOfUrl(url);
+    return backend ? getApiVersion(backend) : undefined;
+};
+
+const onVersionedBackend = () => !!connectedBackend && !!getApiVersion(connectedBackend);
+
 const tokenOwner = (token: string) =>
     Object.entries(settings.store.accountBackends).find(([userId]) => TokenStorage.getToken(userId) === token)?.[1];
 
@@ -394,11 +402,36 @@ function installGatewaySendSanitiser() {
     originalSend = WebSocket.prototype.send;
     WebSocket.prototype.send = function (this: WebSocket, data: any) {
         if (typeof data === "string" && blockForeignIdentify(this, data)) return;
-        const payload = typeof data === "string" && isGatewayUrl(this.url)
-            ? sanitiseGatewayPayload(data)
-            : data;
+        let payload = data;
+        if (typeof data === "string" && isGatewayUrl(this.url)) {
+            payload = onVersionedBackend() ? fluxerGatewayPayload(data) : sanitiseGatewayPayload(data);
+            if (payload == null) return;
+        }
         return originalSend!.call(this, payload);
     };
+}
+
+let OriginalWebSocket: typeof WebSocket | null = null;
+
+function installGatewayUrlRewriter() {
+    if (OriginalWebSocket) return;
+    const Original = OriginalWebSocket = window.WebSocket;
+    window.WebSocket = new Proxy(Original, {
+        construct(target, args: ConstructorParameters<typeof WebSocket>) {
+            const url = String(args[0]);
+            const fluxer = onVersionedBackend() && isGatewayUrl(url);
+            if (fluxer) args[0] = rewriteGatewayUrl(url);
+            const socket: WebSocket = Reflect.construct(target, args);
+            if (fluxer) translateFrames(socket);
+            return socket;
+        }
+    });
+}
+
+function uninstallGatewayUrlRewriter() {
+    if (!OriginalWebSocket) return;
+    window.WebSocket = OriginalWebSocket;
+    OriginalWebSocket = null;
 }
 
 function uninstallGatewaySendSanitiser() {
@@ -1057,6 +1090,8 @@ function installFetchSanitiser() {
                 init = { ...init, body: stripSpoofedFeatures(guildId, init.body) };
             }
         }
+        const version = apiVersionOf(new URL(url, location.origin).href);
+        if (version && typeof input === "string") input = rewriteApiVersion(new URL(input, location.origin).href, version);
         return OriginalFetch(input, init);
     };
 }
@@ -1110,6 +1145,7 @@ function installRegistrationTokenHook() {
     };
 }
 const flaggedGuildProfileRequests = new WeakSet<XMLHttpRequest>();
+const captchaRequests = new WeakSet<XMLHttpRequest>();
 const droppedGuildProfileFields = new WeakMap<XMLHttpRequest, Record<string, unknown>>();
 const guildEditRequests = new WeakMap<XMLHttpRequest, string>();
 
@@ -1173,6 +1209,12 @@ function installXHRSanitiser() {
             if (route && /^\/v\d+\/auth\//.test(route)) url = apiBase(pendingLoginBackend) + route;
         }
 
+        const version = apiVersionOf(new URL(url instanceof URL ? url.href : url, location.origin).href);
+        if (version) {
+            url = rewriteApiVersion(new URL(url instanceof URL ? url.href : url, location.origin).href, version);
+            if (method.toUpperCase() === "POST" && /\/auth\/(login|register)$/.test(new URL(url, location.origin).pathname)) captchaRequests.add(this);
+        }
+
         const publicUrl = discordPublicUrl(urlStr);
         if (publicUrl) {
             url = publicUrl;
@@ -1219,6 +1261,15 @@ function installXHRSanitiser() {
         if (guildId) {
             guildEditRequests.delete(this);
             if (typeof body === "string") body = stripSpoofedFeatures(guildId, body);
+        }
+        if (captchaRequests.delete(this) && typeof body === "string") {
+            const url = xhrUrls.get(this)!;
+            const authBody = url.endsWith("/auth/login") ? fluxerAuthBody(body) : body;
+            getCaptchaToken(url, authBody)
+                .then(token => token && OriginalSetHeader.call(this, "X-Captcha-Token", token))
+                .catch(e => logger.warn("Couldn't solve the captcha", e))
+                .then(() => OriginalSend.call(this, authBody));
+            return;
         }
         return OriginalSend.call(this, body);
     };
@@ -1507,7 +1558,7 @@ function currentGifProvider(): string | undefined {
 
 async function loadGifProviders() {
     const api = getApiEndpoint();
-    if (!api) return;
+    if (!api || onVersionedBackend()) return;
 
     try {
         const res = await fetch(new URL("/_spacebar/api/v1/integrations/gif", withHttps(api)));
@@ -2302,6 +2353,15 @@ export default definePlugin({
         return <AddAccountBackendButton openMenu={(e, onSelect, selected) => this.openBackendMenu(e, onSelect, selected)} />;
     },
 
+    installEarlyHooks() {
+        if (onDiscord) return;
+        if (!connectedBackend) captureConnectedBackend();
+        installFetchSanitiser();
+        installXHRSanitiser();
+        installGatewaySendSanitiser();
+        installGatewayUrlRewriter();
+    },
+
     hasPendingLoginBackend() {
         return pendingLoginBackend != null;
     },
@@ -2310,7 +2370,7 @@ export default definePlugin({
         const backend = pendingLoginBackend;
         if (!backend) return false;
 
-        const res = await fetch(`${apiBase(backend)}/v9/users/@me`, { headers: { authorization: token } }).catch(() => null);
+        const res = await fetch(`${apiBase(backend)}/v${getApiVersion(backend) ?? 9}/users/@me`, { headers: { authorization: token } }).catch(() => null);
         if (!res?.ok) {
             showToast({ text: `Logged in, but ${backendName(backend)} wouldn't confirm the account. Try again.`, variant: "critical" });
             return false;
@@ -2498,6 +2558,7 @@ export default definePlugin({
         loadInstanceInfo().catch(e => logger.warn("Couldn't load instance info", e));
         loadInstanceStats().catch(e => logger.warn("Couldn't load instance stats", e));
         installGatewaySendSanitiser();
+        installGatewayUrlRewriter();
         installDaveClientConnectGuard();
         FluxDispatcher.addInterceptor(reactionEmojiInterceptor);
         FluxDispatcher.addInterceptor(spoilerInterceptor);
@@ -2541,6 +2602,7 @@ export default definePlugin({
         uninstallFetchSanitiser();
         uninstallXHRSanitiser();
         uninstallGatewaySendSanitiser();
+        uninstallGatewayUrlRewriter();
         uninstallDaveClientConnectGuard();
         releaseVoiceState();
         removeInterceptor(boostPerkInterceptor);
@@ -2691,7 +2753,7 @@ export default definePlugin({
             find: "return\"https:\"+window.GLOBAL_ENV.API_ENDPOINT+(",
             replacement: {
                 match: /"https:"\+window\.GLOBAL_ENV\.API_ENDPOINT(?=\+\()/,
-                replace: "($self.withHttps(window.GLOBAL_ENV.API_ENDPOINT))"
+                replace: "($self.installEarlyHooks(),$self.withHttps(window.GLOBAL_ENV.API_ENDPOINT))"
             }
         },
         {
@@ -2713,6 +2775,13 @@ export default definePlugin({
             replacement: {
                 match: /(?<=_getGatewayUrl\(\)\{return null!=this\.resumeUrl\?this\.resumeUrl:)\i(?=\})/,
                 replace: "window.GLOBAL_ENV.GATEWAY_ENDPOINT"
+            }
+        },
+        {
+            find: "_getGatewayUrl(){",
+            replacement: {
+                match: /_getGatewayUrl\(\)\{/,
+                replace: "$&$self.installEarlyHooks();"
             }
         },
         {

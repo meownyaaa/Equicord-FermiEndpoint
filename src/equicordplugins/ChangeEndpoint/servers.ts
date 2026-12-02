@@ -11,6 +11,7 @@ export interface PredefinedServer {
     name: string;
     host: string;
     endpoints?: Partial<Record<EndpointField, string>>;
+    apiVersion?: number;
     codeOfConduct?: string;
 }
 
@@ -47,6 +48,18 @@ export const PREDEFINED_SERVERS: PredefinedServer[] = [
             cdnHost: "cdn.softgaypaws.com",
             gatewayEndpoint: "wss://gateway.softgaypaws.com",
             mediaProxyEndpoint: "media.softgaypaws.com"
+        }
+    },
+    {
+        id: "fluxer",
+        name: "Fluxer",
+        host: "fluxer.app",
+        apiVersion: 1,
+        endpoints: {
+            apiEndpoint: "https://web.fluxer.app/api",
+            cdnHost: "fluxerusercontent.com",
+            gatewayEndpoint: "wss://gateway.fluxer.com",
+            mediaProxyEndpoint: "fluxerusercontent.com"
         }
     },
     { id: "discord", name: "Discord", host: "discord.com", endpoints: {} }

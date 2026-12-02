@@ -5,10 +5,11 @@
  */
 
 import { NativeSettings, RendererSettings } from "@main/settings";
-import { OnHeadersReceivedListenerDetails, session } from "electron";
+import { OnBeforeSendHeadersListenerDetails, OnHeadersReceivedListenerDetails, session } from "electron";
 
 type PolicyMap = Record<string, string[]>;
 
+export const RequestHeaderPatchers: Array<(details: OnBeforeSendHeadersListenerDetails, headers: Record<string, string>) => void> = [];
 export const ResponseHeaderPatchers: Array<(details: OnHeadersReceivedListenerDetails, headers: PolicyMap) => void> = [];
 
 export const ConnectSrc = ["connect-src"];
@@ -212,6 +213,11 @@ function migrateThemeLinks() {
 
 export function initCsp() {
     migrateThemeLinks();
+
+    session.defaultSession.webRequest.onBeforeSendHeaders((details, cb) => {
+        for (const patch of RequestHeaderPatchers) patch(details, details.requestHeaders);
+        cb({ requestHeaders: details.requestHeaders });
+    });
 
     session.defaultSession.webRequest.onHeadersReceived((details, cb) => {
         const { responseHeaders, resourceType, url } = details;

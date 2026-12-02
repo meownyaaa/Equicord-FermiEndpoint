@@ -48,7 +48,10 @@ export const getCdnHost = (backend?: string) =>
 export const getGatewayEndpoint = (backend?: string) =>
     resolveEndpoint("gatewayEndpoint", (host, secure) => `${secure ? "wss" : "ws"}://gateway.${host}`, backend);
 
+export const getApiVersion = (backend = settings.store.backend) => PREDEFINED_SERVERS.find(s => s.id === backend)?.apiVersion;
+
 export interface EndpointEnv {
+    API_VERSION?: number;
     API_ENDPOINT?: string;
     CDN_HOST?: string;
     GATEWAY_ENDPOINT?: string;
@@ -61,6 +64,7 @@ export function writeEndpointEnv(env: EndpointEnv) {
     const gateway = getGatewayEndpoint();
     const cdn = getCdnHost();
     const media = getMediaProxyEndpoint();
+    env.API_VERSION = getApiVersion() ?? 9;
     if (api) env.API_ENDPOINT = api.replace(/^\w+:(?=\/\/)/, "");
     if (gateway) env.GATEWAY_ENDPOINT = env.GATEWAY_ALT_ENDPOINT = gateway;
     if (cdn) env.CDN_HOST = cdn;
